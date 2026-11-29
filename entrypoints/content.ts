@@ -198,29 +198,34 @@ function addGradeMoveButton() {
     select.classList.add('my-grading-select');
 
     // (Re)builds the options, leaving out the group currently being graded.
-    // Names come from a cache, so calling this repeatedly is cheap.
-    // `builtFor` remembers which current group the options were last built
-    // for, so repeated calls do nothing unless that has changed. (null = never
-    // built, so the first call always builds.)
+    // Each option shows the group's name but its value is the group's id,
+    // which is what the move request needs. Groups come from a cache, so
+    // calling this repeatedly is cheap.
+    // `builtFor` remembers the id of the current group the options were last
+    // built for, so repeated calls do nothing unless that has changed.
+    // (null = never built, so the first call always builds.)
     let builtFor: string | null = null;
 
     const fillOptions = () => {
       // '' while the "You are grading ..." link hasn't rendered yet.
-      const current = getCurrentGroup()?.name ?? '';
+      const current = getCurrentGroup()?.id ?? '';
       if (current === builtFor) {
         return; // nothing changed since the last build
       }
 
-      getGroupNamesCached().then((names) => {
+      getGroupsCached().then((groups) => {
         const previous = select.value; // keep the user's pick across rebuilds
 
         select.length = 0; // clear old options
         select.add(new Option('Move Group...', '')); // placeholder
-        for (const name of names) {
-          if (name === current) {
-            continue; // can't move a group's answers into itself
+        if (current !== UNGROUPED_ID) {
+          select.add(new Option('Ungrouped', UNGROUPED_ID));
+        }
+        for (const g of groups) {
+          if (g.id === current) {
+            continue; // can't move a group's answers into itself (compare by id: names can collide)
           }
-          select.add(new Option(name, name)); // (text, value)
+          select.add(new Option(g.name, g.id)); // (text, value)
         }
 
         if (Array.from(select.options).some((o) => o.value === previous)) {
@@ -266,13 +271,19 @@ function addGradeMoveButton() {
       <span aria-hidden="true">Move</span>
     `;
 
-    btn.addEventListener('click', (e) => {
+    btn.addEventListener('click', async (e) => {
       e.stopPropagation();
       if (!select.value) {
         return; // nothing chosen yet
       }
-      // TODO: your move logic. The chosen group name is select.value.
-      console.log('Move to group:', select.value);
+      try {
+        await moveGradedSubmission(select.value);
+        // Reloads the same URL, so we stay on the same submission and the
+        // "You are grading Group ..." link and dropdown pick up the change.
+        location.reload();
+      } catch (err) {
+        console.error('Move failed:', err);
+      }
     });
 
     wrapper.append(select, btn);

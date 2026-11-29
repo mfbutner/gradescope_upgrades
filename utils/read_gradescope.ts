@@ -1,11 +1,19 @@
 /**
- * Helpers for reading things from Gradescope: which page you're on, which
- * group is being graded, and what groups exist for a question.
+ * Read-only helpers for Gradescope: which page you're on, which group is
+ * being graded, and what groups exist for a question. Nothing here changes
+ * anything on the server. Requests that change data live in gradescope-write.ts.
+ *
+ * Please note that functions at the bottom with @internal are private helpers.
  */
 
 // ---------------------------------------------------------------------------
 // Public API (exported)
 // ---------------------------------------------------------------------------
+
+/**
+ * A group as shown to the user (name) and as the server knows it (id).
+ */
+type GroupInfo = { id: string; name: string };
 
 /**
  * Checks whether the current page is a single group's page.
@@ -71,8 +79,8 @@ function getCurrentGroup(): { id: string; name: string } | null {
 }
 
 /**
- * Gets the names of all answer groups for the current question, fetching only
- * once and reusing the result.
+ * Gets all answer groups (id and name) for the current question, fetching
+ * only once and reusing the result.
  *
  * Prefer this in anything the MutationObserver triggers, since that runs
  * constantly. If the request fails, it returns `[]` and clears the cache so
@@ -81,15 +89,15 @@ function getCurrentGroup(): { id: string; name: string } | null {
  * Note: the cache lasts until the page reloads, so groups created later
  * won't appear until then.
  *
- * @returns A promise of the group names.
+ * @returns A promise of the groups.
  */
-function getGroupNamesCached(): Promise<string[]> {
-  groupNamesPromise ??= getGroupNames().catch((err) => {
-    console.warn('Failed to load group names:', err);
-    groupNamesPromise = null; // allow a retry next time
+function getGroupsCached(): Promise<GroupInfo[]> {
+  groupsPromise ??= getGroups().catch((err) => {
+    console.warn('Failed to load groups:', err);
+    groupsPromise = null; // allow a retry next time
     return [];
   });
-  return groupNamesPromise;
+  return groupsPromise;
 }
 
 /**
@@ -110,6 +118,22 @@ function getQuestionIds(): { courseId: string; questionId: string } | null {
   return { courseId, questionId };
 }
 
+/**
+ * Reads the submission id from a grade page URL.
+ *
+ * @returns The id from `/courses/<id>/questions/<id>/submissions/<id>/grade`,
+ *   or `null` on any other page.
+ */
+function getSubmissionId(): string | null {
+  return (
+    location.pathname.match(/^\/courses\/\d+\/questions\/\d+\/submissions\/(\d+)\/grade/)?.[1] ??
+    null
+  );
+}
+
+// ID for the URL to move stuff to ungrouped
+const UNGROUPED_ID = 'ungrouped';
+
 // ---------------------------------------------------------------------------
 // Internal helpers (not exported)
 // ---------------------------------------------------------------------------
@@ -117,45 +141,35 @@ function getQuestionIds(): { courseId: string; questionId: string } | null {
 /**
  * A group as found in Gradescope's embedded page data.
  *
- * @internal Used only by {@link collectGroups} and {@link parseGroupNamesFromProps}.
+ * @internal Used only by {@link collectGroups} and {@link parseGroupsFromProps}.
  */
 type RawGroup = { id: number; title: string; internalTitle: string; hidden: boolean };
 
 /**
  * Holds the in-flight or finished request so it's only made once.
  *
- * @internal State for {@link getGroupNamesCached}.
+ * @internal State for {@link getGroupsCached}.
  */
-let groupNamesPromise: Promise<string[]> | null = null;
+let groupsPromise: Promise<GroupInfo[]> | null = null;
 
 /**
- * Gets the names of all answer groups for the current question.
+ * Gets all answer groups for the current question by fetching the overview
+ * page and reading the data it embeds. The live DOM can't be used because the
+ * group cards don't expose their ids.
  *
- * On the overview page it reads the live DOM. Anywhere else on the question
- * it fetches the overview page and reads the embedded data.
- *
- * Note: the fetched path adds a final `'Ungrouped Submission'` entry, but the
- * live-DOM path doesn't.
- *
- * @internal Helper for {@link getGroupNamesCached}. Not exported on purpose,
+ * @internal Helper for {@link getGroupsCached}. Not exported on purpose,
  *   so callers can't bypass the cache and refetch on every DOM change.
  *
- * @returns The group names, or an empty array if the URL isn't a question
- *   page or the request fails.
+ * @returns The groups, or an empty array if the URL isn't a question page or
+ *   the request fails.
  */
-async function getGroupNames(): Promise<string[]> {
-  // Already on the overview page (/answer_groups): read the live DOM.
-  if (/^\/courses\/\d+\/questions\/\d+\/answer_groups\/?$/.test(location.pathname)) {
-    return parseGroupNames(document);
-  }
-
-  // Anywhere else on this question: fetch the overview page and parse it.
-  const m = location.pathname.match(/^\/courses\/(\d+)\/questions\/(\d+)/);
-  if (!m) {
+async function getGroups(): Promise<GroupInfo[]> {
+  const ids = getQuestionIds();
+  if (!ids) {
     return [];
   }
 
-  const res = await fetch(`/courses/${m[1]}/questions/${m[2]}/answer_groups`, {
+  const res = await fetch(`/courses/${ids.courseId}/questions/${ids.questionId}/answer_groups`, {
     credentials: 'same-origin',
   });
   if (!res.ok) {
@@ -165,55 +179,29 @@ async function getGroupNames(): Promise<string[]> {
 
   const doc = new DOMParser().parseFromString(await res.text(), 'text/html');
   // The cards are rendered client-side, so read the JSON the page embeds.
-  const names = parseGroupNamesFromProps(doc);
-  if (names.length === 0) {
+  const groups = parseGroupsFromProps(doc);
+  if (groups.length === 0) {
     console.warn('No groups found in the fetched page data.');
   }
-  names.push('Ungrouped Submission');
-  return names;
+  return groups;
 }
 
 /**
- * Reads group names from the answer-group cards on a page.
- *
- * Only works on a page where the cards are actually in the DOM (the live
- * overview page). A page fetched with `fetch` renders its cards client-side,
- * so use {@link parseGroupNamesFromProps} for that instead.
- *
- * @internal Helper for {@link getGroupNames}.
- *
- * @param root - The live `document`, or a document parsed from HTML.
- * @returns The non-empty card titles, in page order.
- */
-function parseGroupNames(root: ParentNode): string[] {
-  // Cards live inside this container; fall back to the whole root if absent.
-  const container = root.querySelector('.answerGroupContent.js-answersContainer') ?? root;
-
-  const titles = container.querySelectorAll(
-    '.answerGroupCard.answerGroupCard-collapsed .answerGroupCard--title'
-  );
-
-  return Array.from(titles)
-    .map((t) => t.textContent?.trim() ?? '')
-    .filter((name) => name.length > 0);
-}
-
-/**
- * Reads group names from the JSON that the groups page embeds in element
+ * Reads groups from the JSON that the groups page embeds in element
  * attributes. Use this on HTML you fetched, since its cards aren't rendered.
  *
  * Skips hidden groups, groups with no title, and Gradescope's auto-made
  * clusters of ungrouped answers (those have OCR text in `internal_title`,
  * while groups you named leave it empty).
  *
- * @internal Helper for {@link getGroupNames}.
+ * @internal Helper for {@link getGroups}.
  *
  * @param doc - A document parsed from the answer-groups page HTML. The parser
  *   decodes the `&quot;` entities when attributes are read, so the JSON
  *   parses normally.
- * @returns The titles of the groups you created.
+ * @returns The id and title of the groups you created.
  */
-function parseGroupNamesFromProps(doc: Document): string[] {
+function parseGroupsFromProps(doc: Document): GroupInfo[] {
   const found = new Map<number, RawGroup>();
 
   doc.querySelectorAll('*').forEach((el) => {
@@ -232,7 +220,7 @@ function parseGroupNamesFromProps(doc: Document): string[] {
 
   return Array.from(found.values())
     .filter((g) => !g.hidden && g.title.trim().length > 0 && g.internalTitle.trim() === '')
-    .map((g) => g.title.trim());
+    .map((g) => ({ id: String(g.id), name: g.title.trim() }));
 }
 
 /**
@@ -242,7 +230,7 @@ function parseGroupNamesFromProps(doc: Document): string[] {
  * `title`, and both `question_id` and `internal_title` keys. Nested arrays
  * and objects are searched too.
  *
- * @internal Helper for {@link parseGroupNamesFromProps}.
+ * @internal Helper for {@link parseGroupsFromProps}.
  *
  * @param node - Any parsed JSON value.
  * @param out - Map to add groups to, keyed by group id (so duplicates collapse).
@@ -272,4 +260,13 @@ function collectGroups(node: unknown, out: Map<number, RawGroup>) {
   }
 }
 
-export { isGroupPage, isGradePage, getCurrentGroup, getGroupNamesCached, getQuestionIds };
+export {
+  isGroupPage,
+  isGradePage,
+  getCurrentGroup,
+  getGroupsCached,
+  getQuestionIds,
+  getSubmissionId,
+  UNGROUPED_ID,
+};
+export type { GroupInfo };
