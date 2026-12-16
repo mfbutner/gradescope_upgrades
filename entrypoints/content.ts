@@ -1,33 +1,5 @@
 // Runs on Gradescope pages when they're opened.
-
-// Reads the group being graded from the "You are grading Group <name>" link on
-// the grading page. Needs no arguments; it looks the link up itself.
-// Returns e.g. { id: '1737660370', name: 'Blank' }, or null if it isn't there.
-function getCurrentGroup(): { id: string; name: string } | null {
-  const link = document.querySelector<HTMLAnchorElement>(
-    '.submissionGraderViewer--groupModeFrame a[href*="/answer_groups/"]'
-  );
-  if (!link) {
-    return null;
-  }
-
-  // href looks like /courses/1427172/questions/78291463/answer_groups/1737660370
-  // or, for a submission that isn't in a group yet, .../answer_groups/ungrouped?submission_id=...
-  const id = link.getAttribute('href')?.match(/\/answer_groups\/(\d+|ungrouped)/)?.[1];
-  if (!id) {
-    return null;
-  }
-
-  // The link's spans nest like <span><i/><span> Group <span>Blank</span></span></span>,
-  // so the last span in document order is the one holding just the name.
-  const spans = link.querySelectorAll('span');
-  const name =
-    spans[spans.length - 1]?.textContent?.trim() ||
-    link.textContent?.trim().replace(/^Group\s+/, '') ||
-    '';
-
-  return { id, name };
-}
+//import { escapeHtml } from '../utils/html';
 
 function addCodeOption() {
   const type_form = document.querySelector('#submission_method_ .form--radioOptions');
@@ -64,143 +36,9 @@ function addCodeOption() {
   type_form.appendChild(code_type);
 }
 
-// Reads group names out of the answer-group cards under `root`
-// (the live document, or a document parsed from fetched HTML).
-function parseGroupNames(root: ParentNode): string[] {
-  // Cards live inside this container; fall back to the whole root if absent.
-  const container = root.querySelector('.answerGroupContent.js-answersContainer') ?? root;
-
-  // The name is the text of the card's title link, e.g. "Test".
-  const titles = container.querySelectorAll(
-    '.answerGroupCard.answerGroupCard-collapsed .answerGroupCard--title'
-  );
-
-  return Array.from(titles)
-    .map((t) => t.textContent?.trim() ?? '')
-    .filter((name) => name.length > 0);
-}
-
-type RawGroup = { id: number; title: string; internalTitle: string; hidden: boolean };
-
-// Walks parsed JSON and collects every answer-group object. Those are the ones
-// that carry both `question_id` and `internal_title` (as seen in the page data).
-function collectGroups(node: unknown, out: Map<number, RawGroup>) {
-  if (Array.isArray(node)) {
-    node.forEach((n) => collectGroups(n, out));
-    return;
-  }
-  if (node && typeof node === 'object') {
-    const o = node as Record<string, unknown>;
-    if (
-      typeof o.id === 'number' &&
-      typeof o.title === 'string' &&
-      'question_id' in o &&
-      'internal_title' in o
-    ) {
-      out.set(o.id, {
-        id: o.id,
-        title: o.title,
-        // null or "" on groups you made; holds the OCR text on auto-made clusters.
-        internalTitle: typeof o.internal_title === 'string' ? o.internal_title : '',
-        hidden: o.hidden === true,
-      });
-    }
-    Object.values(o).forEach((v) => collectGroups(v, out));
-  }
-}
-
-// The groups page ships its data as JSON inside an element attribute (the
-// &quot;-escaped text). DOMParser decodes the entities when we read attributes.
-function parseGroupNamesFromProps(doc: Document): string[] {
-  const found = new Map<number, RawGroup>();
-
-  doc.querySelectorAll('*').forEach((el) => {
-    for (const attr of Array.from(el.attributes)) {
-      const v = attr.value;
-      if (v.length < 2 || (v[0] !== '{' && v[0] !== '[')) {
-        continue;
-      }
-      try {
-        collectGroups(JSON.parse(v), found);
-      } catch {
-        // Not JSON; ignore.
-      }
-    }
-  });
-
-  // Auto-made clusters of ungrouped answers carry OCR text in `internal_title`
-  // (and reuse it as their title). Groups you named have it empty or null.
-  return Array.from(found.values())
-    .filter((g) => !g.hidden && g.title.trim().length > 0 && g.internalTitle.trim() === '')
-    .map((g) => g.title.trim());
-}
-
-// Returns the names of all answer groups for the current question.
-async function getGroupNames(): Promise<string[]> {
-  // Already on the overview page (/answer_groups): read the live DOM.
-  if (/^\/courses\/\d+\/questions\/\d+\/answer_groups\/?$/.test(location.pathname)) {
-    return parseGroupNames(document);
-  }
-
-  // Anywhere else on this question: fetch the overview page and parse it.
-  const m = location.pathname.match(/^\/courses\/(\d+)\/questions\/(\d+)/);
-  if (!m) {
-    return [];
-  }
-
-  const res = await fetch(`/courses/${m[1]}/questions/${m[2]}/answer_groups`, {
-    credentials: 'same-origin',
-  });
-  if (!res.ok) {
-    console.warn('Could not load the answer groups page:', res.status);
-    return [];
-  }
-
-  const doc = new DOMParser().parseFromString(await res.text(), 'text/html');
-  // The cards are rendered client-side, so read the JSON the page embeds.
-  const names = parseGroupNamesFromProps(doc);
-  if (names.length === 0) {
-    console.warn('No groups found in the fetched page data.');
-  }
-  names.push('Ungrouped Submission');
-  return names;
-}
-
-// Fetch the group names once and reuse them. The MutationObserver calls our
-// inject functions constantly, so this must not refetch every time.
-let groupNamesPromise: Promise<string[]> | null = null;
-function getGroupNamesCached(): Promise<string[]> {
-  groupNamesPromise ??= getGroupNames().catch((err) => {
-    console.warn('Failed to load group names:', err);
-    groupNamesPromise = null; // allow a retry next time
-    return [];
-  });
-  return groupNamesPromise;
-}
-
-// True only on a single group's page, e.g.
-//   /courses/1427172/questions/78291463/answer_groups/1754370636   -> true
-//   /courses/1427172/questions/78291463/answer_groups              -> false
-// The trailing number (the group id) is what tells them apart.
-function isGroupPage(): boolean {
-  return /^\/courses\/\d+\/questions\/\d+\/answer_groups\/\d+\/?$/.test(location.pathname);
-}
-
-// True only on a grading page opened in group mode, e.g.
-//   /courses/1427172/questions/78291463/submissions/4252176967/grade?group_mode=true
-function isGradePage(): boolean {
-  const pathOk = /^\/courses\/\d+\/questions\/\d+\/submissions\/\d+\/grade\/?$/.test(
-    location.pathname
-  );
-  // location.pathname leaves out the "?group_mode=true" part, so check it separately.
-  const groupMode = new URLSearchParams(location.search).get('group_mode') === 'true';
-  return pathOk && groupMode;
-}
-
 // ---------------------------------------------------------------------------
 // Replace "REMOVE" on each answer in a group with "MOVE"
 // ---------------------------------------------------------------------------
-
 const MOVE_BTN_ATTR = 'data-my-move-answer';
 
 // Moves one answer out of the current group into another.
@@ -291,12 +129,12 @@ function onSpaceKey(e: KeyboardEvent) {
     return;
   }
 
-  const target = e.target as Element | null;
-
   // Typing in a text field: leave completely alone.
-  if (target?.closest('input, textarea, select, [contenteditable="true"]')) {
+  if (isTypingTarget(e.target)) {
     return;
   }
+
+  const target = e.target as Element | null;
 
   // Always keep the key from reaching Gradescope's shortcut handler, even when
   // a button has focus (e.g. right after clicking MOVE). We don't preventDefault,
@@ -360,29 +198,34 @@ function addGradeMoveButton() {
     select.classList.add('my-grading-select');
 
     // (Re)builds the options, leaving out the group currently being graded.
-    // Names come from a cache, so calling this repeatedly is cheap.
-    // `builtFor` remembers which current group the options were last built
-    // for, so repeated calls do nothing unless that has changed. (null = never
-    // built, so the first call always builds.)
+    // Each option shows the group's name but its value is the group's id,
+    // which is what the move request needs. Groups come from a cache, so
+    // calling this repeatedly is cheap.
+    // `builtFor` remembers the id of the current group the options were last
+    // built for, so repeated calls do nothing unless that has changed.
+    // (null = never built, so the first call always builds.)
     let builtFor: string | null = null;
 
     const fillOptions = () => {
       // '' while the "You are grading ..." link hasn't rendered yet.
-      const current = getCurrentGroup()?.name ?? '';
+      const current = getCurrentGroup()?.id ?? '';
       if (current === builtFor) {
         return; // nothing changed since the last build
       }
 
-      getGroupNamesCached().then((names) => {
+      getGroupsCached().then((groups) => {
         const previous = select.value; // keep the user's pick across rebuilds
 
         select.length = 0; // clear old options
         select.add(new Option('Move Group...', '')); // placeholder
-        for (const name of names) {
-          if (name === current) {
-            continue; // can't move a group's answers into itself
+        if (current !== UNGROUPED_ID) {
+          select.add(new Option('Ungrouped', UNGROUPED_ID));
+        }
+        for (const g of groups) {
+          if (g.id === current) {
+            continue; // can't move a group's answers into itself (compare by id: names can collide)
           }
-          select.add(new Option(name, name)); // (text, value)
+          select.add(new Option(g.name, g.id)); // (text, value)
         }
 
         if (Array.from(select.options).some((o) => o.value === previous)) {
@@ -428,13 +271,19 @@ function addGradeMoveButton() {
       <span aria-hidden="true">Move</span>
     `;
 
-    btn.addEventListener('click', (e) => {
+    btn.addEventListener('click', async (e) => {
       e.stopPropagation();
       if (!select.value) {
         return; // nothing chosen yet
       }
-      // TODO: your move logic. The chosen group name is select.value.
-      console.log('Move to group:', select.value);
+      try {
+        await moveGradedSubmission(select.value);
+        // Reloads the same URL, so we stay on the same submission and the
+        // "You are grading Group ..." link and dropdown pick up the change.
+        location.reload();
+      } catch (err) {
+        console.error('Move failed:', err);
+      }
     });
 
     wrapper.append(select, btn);
@@ -456,18 +305,6 @@ const groups: Group[] = [
 ];
 
 const SIDEBAR_ID = 'my-grading-sidebar';
-
-// Group names are user-typed, so escape them before putting them in innerHTML.
-function escapeHtml(s: string): string {
-  const map: Record<string, string> = {
-    '&': '&amp;',
-    '<': '&lt;',
-    '>': '&gt;',
-    '"': '&quot;',
-    "'": '&#39;',
-  };
-  return s.replace(/[&<>"']/g, (c) => map[c]);
-}
 
 // Rebuilds the sidebar contents from `groups`. Reuses Gradescope's own class
 // names so it picks up their styling.
